@@ -96,7 +96,7 @@ function recreateTables()
   /* Create the bookmark hyperlink */
   var link = document.getElementById('saveLink');
   if (link) {
-    link.href = 'subnets.html?network='+inet_ntoa(curNetwork)+'&mask='+curMask+'&division='+binToAscii(nodeToString(rootSubnet));
+    link.href = location.pathname+'?network='+inet_ntoa(curNetwork)+'&mask='+curMask+'&division='+binToAscii(nodeToString(rootSubnet));
   }
 }
 
@@ -404,11 +404,11 @@ function calcOnLoad()
 {
   preloadSubnetImages();
   args = parseQueryString();
-  if (args['network'] && args['mask'] && args['division']) {
+  if (args['network'] && args['mask']) {
     document.forms['calc'].elements['network'].value = args['network'];
     document.forms['calc'].elements['netbits'].value = args['mask'];
     updateNetwork();
-    var division = asciiToBin(args['division']);
+    var division = asciiToBin(args['division'] || '1.0');
     rootSubnet = [0, 0, null];
     if (division != '0') {
       loadNode(rootSubnet, division);

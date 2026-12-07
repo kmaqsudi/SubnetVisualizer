@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# subnetviz - launch the Visual Subnet Calculator from the command line.
+#
+#   subnetviz                      open the calculator in your browser
+#   subnetviz 10.0.0.0/16 -s 24    open with 10.0.0.0/16 already split into /24s
+#   subnetviz --serve -p 8080      serve it over HTTP (python3) on port 8080
+#   subnetviz --docker             build + run the nginx Docker image
+#
+# Run `subnetviz --help` for all options.
+set -euo pipefail
+
+VERSION="1.0.0"
+PROG="$(basename "$0")"
+
+# Resolve the real location of this script (follows Homebrew's bin/ symlink)
+# so we can find subnets.html, img/ and the Dockerfile next to it.
+resolve_dir() {
+  local src="$1" dir
+  while [ -L "$src" ]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    [[ "$src" != /* ]] && src="$dir/$src"
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+APP_DIR="$(resolve_dir "${BASH_SOURCE[0]}")"
+
+usage() {
+  cat <<EOF
+Usage: $PROG [CIDR] [options]
+
+Open the Visual Subnet Calculator, optionally pre-loaded with a network.
+
+Arguments:
+  CIDR                 Base network to load, e.g. 10.0.0.0/16 (default 192.168.0.0/16)
+
+Options:
+  -s, --split BITS     Pre-divide the base network into /BITS subnets (max 12 levels deep)
+      --serve          Serve over HTTP with python3 instead of opening the file directly
+  -p, --port PORT      Port for --serve (default 8000) or --docker (default 5001)
+  -b, --bind ADDR      Address to bind with --serve/--docker (default 127.0.0.1)
+      --docker         Build and run the nginx Docker image (foreground, Ctrl-C stops it)
+  -n, --no-open        Don't launch a browser; just print the URL
+  -h, --help           Show this help
+  -V, --version        Show version
+
+Examples:
+  $PROG
+  $PROG 10.0.0.0/16 --split 20
+  $PROG 172.16.0.0/12 --serve --port 9000
+  $PROG --docker -p 5001
+EOF
+}
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+
+# ---- argument parsing --------------------------------------------------------
+cidr="" split="" mode="file" port="" bind="127.0.0.1" open_browser=1
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)    usage; exit 0 ;;
+    -V|--version) echo "$PROG $VERSION"; exit 0 ;;
+    -s|--split)   [ $# -ge 2 ] || die "$1 needs a value"; split="$2"; shift ;;
+    --split=*)    split="${1#*=}" ;;
+    -p|--port)    [ $# -ge 2 ] || die "$1 needs a value"; port="$2"; shift ;;
+    --port=*)     port="${1#*=}" ;;
+    -b|--bind)    [ $# -ge 2 ] || die "$1 needs a value"; bind="$2"; shift ;;
+    --bind=*)     bind="${1#*=}" ;;
+    --serve)      mode="serve" ;;
+    --docker)     mode="docker" ;;
+    -n|--no-open) open_browser=0 ;;
+    -*)           die "unknown option: $1 (see --help)" ;;
+    *)            [ -z "$cidr" ] || die "only one CIDR may be given"; cidr="$1" ;;
+  esac
+  shift
+done
+
+# --port alone implies --serve
+[ "$mode" = "file" ] && [ -n "$port" ] && mode="serve"
+if [ -z "$port" ]; then
+  [ "$mode" = "docker" ] && port=5001 || port=8000
+fi
+[[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "invalid port: $port"
+
+# ---- build the query string --------------------------------------------------
+query=""
+if [ -n "$cidr" ] || [ -n "$split" ]; then
+  [ -n "$cidr" ] || cidr="192.168.0.0/16"
+  [[ "$cidr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]] \
+    || die "invalid CIDR: $cidr (expected e.g. 10.0.0.0/16)"
+  for i in 1 2 3 4; do
+    [ "${BASH_REMATCH[$i]}" -le 255 ] || die "invalid CIDR: $cidr (octet > 255)"
+  done
+  network="${cidr%/*}"
+  mask="${cidr#*/}"
+  [ "$mask" -le 32 ] || die "invalid mask: /$mask (must be 0-32)"
+
+  # The page encodes the division tree as a pre-order bit string
+  # ('1' = divided, '0' = leaf), packed LSB-first into hex nibbles.
+  bits="0"
+  if [ -n "$split" ]; then
+    split="${split#/}"
+    [[ "$split" =~ ^[0-9]+$ ]] || die "invalid --split: $split"
+    [ "$split" -le 32 ] || die "--split must be <= 32"
+    [ "$split" -ge "$mask" ] || die "--split /$split is larger than the base network /$mask"
+    depth=$(( split - mask ))
+    [ "$depth" -le 12 ] || die "--split /$split from /$mask is $depth levels ($(( 1 << depth )) subnets); max is 12 levels"
+    bits="0"
+    for (( d = 0; d < depth; d++ )); do bits="1${bits}${bits}"; done
+  fi
+  hex=""
+  for (( i = 0; i < ${#bits}; i += 4 )); do
+    nib=0 chunk="${bits:i:4}"
+    for (( j = 0; j < ${#chunk}; j++ )); do
+      [ "${chunk:j:1}" = 1 ] && nib=$(( nib | (1 << j) ))
+    done
+    hex+=$(printf '%x' "$nib")
+  done
+  query="?network=${network}&mask=${mask}&division=${#bits}.${hex}"
+fi
+
+open_url() {
+  local url="$1"
+  if [ "$open_browser" -eq 0 ]; then return; fi
+  if command -v open >/dev/null 2>&1; then open "$url"
+  elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$url" >/dev/null 2>&1 &
+  else echo "Open this URL in your browser: $url"
+  fi
+}
+
+# Open the browser once the server answers (runs in the background).
+open_when_ready() {
+  local url="$1" check="http://127.0.0.1:${port}/"
+  [ "$open_browser" -eq 1 ] || return 0
+  (
+    for _ in $(seq 1 50); do
+      if curl -fsS -o /dev/null "$check" 2>/dev/null; then open_url "$url"; exit 0; fi
+      sleep 0.2
+    done
+    echo "$PROG: server did not respond; open $url manually" >&2
+  ) &
+}
+
+display_host() { [ "$bind" = "0.0.0.0" ] && echo "localhost" || echo "$bind"; }
+
+# ---- run ---------------------------------------------------------------------
+case "$mode" in
+  file)
+    page="$APP_DIR/subnets.html"
+    [ -f "$page" ] || die "can't find $page"
+    url="file://${page}${query}"
+    if [ "$open_browser" -eq 0 ]; then echo "$url"; exit 0; fi
+    if [ -z "$query" ]; then
+      open_url "$url"
+    else
+      # macOS `open` drops query strings from file:// URLs, so hop through a
+      # tiny redirect page that carries the full URL.
+      shim="$(mktemp -t subnetviz).html"
+      printf '<meta http-equiv="refresh" content="0;url=%s">\n' "$url" > "$shim"
+      open_url "$shim"
+    fi
+    echo "Opened $url"
+    ;;
+
+  serve)
+    command -v python3 >/dev/null 2>&1 || die "--serve needs python3 (or use --docker, or omit --serve to open the file directly)"
+    url="http://$(display_host):${port}/subnets.html${query}"
+    echo "Serving Visual Subnet Calculator at $url  (Ctrl-C to stop)"
+    open_when_ready "$url"
+    exec python3 -m http.server "$port" --bind "$bind" --directory "$APP_DIR"
+    ;;
+
+  docker)
+    command -v docker >/dev/null 2>&1 || die "--docker needs Docker installed and running"
+    docker info >/dev/null 2>&1 || die "Docker daemon isn't running"
+    image="subnetviz:$VERSION"
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+      echo "Building Docker image $image ..."
+      docker build -q -t "$image" "$APP_DIR" >/dev/null
+    fi
+    url="http://$(display_host):${port}/${query}"
+    echo "Running Visual Subnet Calculator at $url  (Ctrl-C to stop)"
+    open_when_ready "$url"
+    exec docker run --rm --name "subnetviz-$port" -p "${bind}:${port}:80" "$image"
+    ;;
+esac
