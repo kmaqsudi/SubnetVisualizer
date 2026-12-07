@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# subnetviz - launch the Visual Subnet Calculator from the command line.
+# subnetviz - visual subnet calculator for the terminal (and, on request, the browser).
 #
-#   subnetviz                      open the calculator in your browser
-#   subnetviz 10.0.0.0/16 -s 24    open with 10.0.0.0/16 already split into /24s
-#   subnetviz --serve -p 8080      serve it over HTTP (python3) on port 8080
-#   subnetviz --docker             build + run the nginx Docker image
+#   subnetviz 10.0.0.0/16 -s 18        print 10.0.0.0/16 split into /18s
+#   subnetviz 10.0.0.0/16 -i           divide/join subnets interactively
+#   subnetviz 10.0.0.0/16 --web        open the HTML version instead
 #
-# Run `subnetviz --help` for all options.
+# Run `subnetviz --help` for all options. Works with macOS's stock bash 3.2.
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 PROG="$(basename "$0")"
+MAX_LEAVES=4096
+DEFAULT_CIDR="192.168.0.0/16"
 
 # Resolve the real location of this script (follows Homebrew's bin/ symlink)
-# so we can find subnets.html, img/ and the Dockerfile next to it.
+# so web mode can find subnets.html, img/ and the Dockerfile next to it.
 resolve_dir() {
   local src="$1" dir
   while [ -L "$src" ]; do
@@ -29,159 +30,463 @@ usage() {
   cat <<EOF
 Usage: $PROG [CIDR] [options]
 
-Open the Visual Subnet Calculator, optionally pre-loaded with a network.
+Visual subnet calculator. Prints to the terminal by default.
 
 Arguments:
-  CIDR                 Base network to load, e.g. 10.0.0.0/16 (default 192.168.0.0/16)
+  CIDR                 Base network, e.g. 10.0.0.0/16 (default $DEFAULT_CIDR)
 
-Options:
-  -s, --split BITS     Pre-divide the base network into /BITS subnets (max 12 levels deep)
-      --serve          Serve over HTTP with python3 instead of opening the file directly
-  -p, --port PORT      Port for --serve (default 8000) or --docker (default 5001)
-  -b, --bind ADDR      Address to bind with --serve/--docker (default 127.0.0.1)
-      --docker         Build and run the nginx Docker image (foreground, Ctrl-C stops it)
-  -n, --no-open        Don't launch a browser; just print the URL
+Layout:
+  -s, --split BITS     Split every subnet into /BITS subnets
+  -d, --divide CIDR    Divide CIDR in half (repeatable; carves it out first if needed)
+
+Terminal output:
+  -i, --interactive    Divide/join subnets at a prompt (default when no CIDR is given)
+  -f, --flat           Plain table, no tree
+  -m, --netmask        Show the dotted netmask column
+      --csv            CSV output (one row per subnet)
+      --no-color       Disable colors (also honors NO_COLOR)
+
+Web (HTML) output:
+  -w, --web            Open the HTML calculator in your browser with this layout
+      --serve          Like --web, but serve over HTTP with python3
+      --docker         Like --web, but run the nginx Docker image (Ctrl-C stops it)
+  -p, --port PORT      Port for --serve (default 8000) / --docker (default 5001); implies --serve
+  -b, --bind ADDR      Address to bind for --serve/--docker (default 127.0.0.1)
+  -n, --no-open        With web modes: print the URL instead of opening a browser
+
   -h, --help           Show this help
   -V, --version        Show version
 
 Examples:
-  $PROG
-  $PROG 10.0.0.0/16 --split 20
-  $PROG 172.16.0.0/12 --serve --port 9000
-  $PROG --docker -p 5001
+  $PROG 10.0.0.0/16 -s 18
+  $PROG 10.0.0.0/16 -d 10.0.0.0/24 -d 10.0.0.0/26
+  $PROG 10.0.0.0/22 -s 24 --csv
+  $PROG 10.0.0.0/16 -i
+  $PROG 10.0.0.0/16 -s 20 --web
 EOF
 }
 
 die() { echo "$PROG: $*" >&2; exit 1; }
 
+# ---- IPv4 helpers (results returned in globals to avoid subshells) -----------
+_ERR="" _A=0 _M=0 _S=""
+
+int2ip() { _S="$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"; }
+blocksize() { echo $(( 1 << (32 - $1) )); }
+
+# parse_cidr STR -> _A (network int), _M (mask). Returns 1 with _ERR on failure.
+# A host address (e.g. 10.0.0.20/16) is normalized to its network, with a note in _ERR.
+parse_cidr() {
+  local s="$1" i o a
+  if ! [[ "$s" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]]; then
+    _ERR="invalid CIDR: $s (expected e.g. 10.0.0.0/16)"; return 1
+  fi
+  for i in 1 2 3 4; do
+    o=$(( 10#${BASH_REMATCH[$i]} ))
+    if [ "$o" -gt 255 ]; then _ERR="invalid CIDR: $s (octet > 255)"; return 1; fi
+  done
+  _M=$(( 10#${BASH_REMATCH[5]} ))
+  if [ "$_M" -gt 32 ]; then _ERR="invalid mask: /$_M (must be 0-32)"; return 1; fi
+  a=$(( (10#${BASH_REMATCH[1]} << 24) | (10#${BASH_REMATCH[2]} << 16) | (10#${BASH_REMATCH[3]} << 8) | 10#${BASH_REMATCH[4]} ))
+  _A=$(( a & ~((1 << (32 - _M)) - 1) & 0xFFFFFFFF ))
+  _ERR=""
+  if [ "$_A" -ne "$a" ]; then int2ip "$_A"; _ERR="note: $s is not on a /$_M boundary; using $_S/$_M"; fi
+  return 0
+}
+
+# ---- layout model --------------------------------------------------------------
+# The layout is the sorted list of leaf subnets: LA[i] = network int, LM[i] = mask.
+BASE_A=0 BASE_M=0
+LA=() LM=()
+
+reset_layout() { LA=("$BASE_A"); LM=("$BASE_M"); }
+
+# divide_leaf I: replace leaf I by its two halves.
+divide_leaf() {
+  local i=$1 a m half n=${#LA[@]}
+  a=${LA[$i]} m=${LM[$i]}
+  if [ "$m" -ge 32 ]; then int2ip "$a"; _ERR="$_S/32 can't be divided"; return 1; fi
+  if [ "$n" -ge "$MAX_LEAVES" ]; then _ERR="limit of $MAX_LEAVES subnets reached"; return 1; fi
+  half=$(( 1 << (31 - m) ))
+  LA=("${LA[@]:0:$i}" "$a" $(( a + half )) "${LA[@]:$((i + 1))}")
+  LM=("${LM[@]:0:$i}" $(( m + 1 )) $(( m + 1 )) "${LM[@]:$((i + 1))}")
+}
+
+# find_leaf ADDR -> echoes index of the leaf containing ADDR
+find_leaf() {
+  local i n=${#LA[@]}
+  for (( i = 0; i < n; i++ )); do
+    if [ "$1" -ge "${LA[$i]}" ] && [ "$1" -lt $(( LA[i] + (1 << (32 - LM[i])) )) ]; then echo "$i"; return; fi
+  done
+  echo -1
+}
+
+# divide_cidr ADDR MASK: carve out ADDR/MASK (splitting parents as needed), then divide it.
+divide_cidr() {
+  local a=$1 m=$2 i
+  int2ip "$a"; local label="$_S/$m"
+  if [ "$m" -lt "$BASE_M" ] || [ $(( a & ~((1 << (32 - BASE_M)) - 1) & 0xFFFFFFFF )) -ne "$BASE_A" ]; then
+    _ERR="$label is outside the base network"; return 1
+  fi
+  i=$(find_leaf "$a")
+  if [ "${LM[$i]}" -gt "$m" ]; then _ERR="$label is already divided"; return 1; fi
+  while [ "${LM[$i]}" -lt "$m" ]; do
+    divide_leaf "$i" || return 1
+    [ "$a" -ge "${LA[$((i + 1))]}" ] && i=$(( i + 1 ))
+  done
+  divide_leaf "$i"
+}
+
+# join_leaf I [MASK]: merge leaf I back into its enclosing /MASK (default: its parent).
+join_leaf() {
+  local i=$1 m=${2:-} a size p s e n=${#LA[@]}
+  [ -n "$m" ] || m=$(( LM[i] - 1 ))
+  if [ "$m" -lt "$BASE_M" ]; then int2ip "$BASE_A"; _ERR="can't join above the base network $_S/$BASE_M"; return 1; fi
+  if [ "$m" -ge "${LM[$i]}" ]; then _ERR="join target /$m must be larger than /${LM[$i]}"; return 1; fi
+  a=${LA[$i]}
+  size=$(( 1 << (32 - m) ))
+  p=$(( a & ~(size - 1) & 0xFFFFFFFF ))
+  s=$i; while [ "$s" -gt 0 ] && [ "${LA[$((s - 1))]}" -ge "$p" ]; do s=$(( s - 1 )); done
+  e=$i; while [ $(( e + 1 )) -lt "$n" ] && [ "${LA[$((e + 1))]}" -lt $(( p + size )) ]; do e=$(( e + 1 )); done
+  LA=("${LA[@]:0:$s}" "$p" "${LA[@]:$((e + 1))}")
+  LM=("${LM[@]:0:$s}" "$m" "${LM[@]:$((e + 1))}")
+}
+
+# split_all BITS: split every leaf larger than /BITS into /BITS subnets.
+split_all() {
+  local b=$1 i n=${#LA[@]} total=0 k cnt size
+  if [ "$b" -gt 32 ]; then _ERR="split must be <= /32"; return 1; fi
+  if [ "$b" -lt "$BASE_M" ]; then _ERR="/$b is larger than the base network /$BASE_M"; return 1; fi
+  for (( i = 0; i < n; i++ )); do
+    if [ "${LM[$i]}" -lt "$b" ]; then
+      if [ $(( b - LM[i] )) -gt 12 ]; then total=$(( MAX_LEAVES + 1 )); break; fi
+      total=$(( total + (1 << (b - LM[i])) ))
+    else total=$(( total + 1 )); fi
+  done
+  if [ "$total" -gt "$MAX_LEAVES" ]; then _ERR="splitting into /$b would make more than $MAX_LEAVES subnets"; return 1; fi
+  local NA=() NM=()
+  size=$(( 1 << (32 - b) ))
+  for (( i = 0; i < n; i++ )); do
+    if [ "${LM[$i]}" -lt "$b" ]; then
+      cnt=$(( 1 << (b - LM[i]) ))
+      for (( k = 0; k < cnt; k++ )); do NA+=($(( LA[i] + k * size ))); NM+=("$b"); done
+    else NA+=("${LA[$i]}"); NM+=("${LM[$i]}"); fi
+  done
+  LA=("${NA[@]}"); LM=("${NM[@]}")
+}
+
+# ---- rendering -------------------------------------------------------------------
+SHOW_NETMASK=0 FLAT=0 USE_COLOR=0
+case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+  *UTF-8*|*utf-8*|*UTF8*|*utf8*) T_MID="├─ " T_END="└─ " T_BAR="│  " ;;
+  *)                             T_MID="|- " T_END="\`- " T_BAR="|  " ;;
+esac
+T_GAP="   "
+C_DIM="" C_BOLD="" C_NUM="" C_OFF=""
+setup_color() {
+  if [ "$USE_COLOR" -eq 1 ]; then C_DIM=$'\033[2m' C_BOLD=$'\033[1m' C_NUM=$'\033[36m' C_OFF=$'\033[0m'
+  else C_DIM="" C_BOLD="" C_NUM="" C_OFF=""; fi
+}
+
+# Row buffers filled by walk()
+R_NUM=() R_TREE=() R_TLEN=() R_NM=() R_RANGE=() R_USE=() R_HOSTS=() R_LEAF=()
+_PTR=0 _LEAFNO=0
+
+add_row() { # leaf? addr mask tree tlen
+  local leaf=$1 a=$2 m=$3 last f l nm hosts use
+  last=$(( a + (1 << (32 - m)) - 1 ))
+  int2ip "$a"; f=$_S; int2ip "$last"; l=$_S
+  int2ip $(( (0xFFFFFFFF << (32 - m)) & 0xFFFFFFFF )); nm=$_S
+  if [ "$m" -eq 32 ]; then use="$f"; hosts=1
+  elif [ "$m" -eq 31 ]; then use="$f - $l"; hosts=2
+  else int2ip $(( a + 1 )); use="$_S"; int2ip $(( last - 1 )); use="$use - $_S"; hosts=$(( last - a - 1 )); fi
+  if [ "$m" -eq 32 ]; then R_RANGE+=("$f"); else R_RANGE+=("$f - $l"); fi
+  R_TREE+=("$4"); R_TLEN+=("$5"); R_NM+=("$nm"); R_LEAF+=("$leaf")
+  if [ "$leaf" -eq 1 ]; then
+    _LEAFNO=$(( _LEAFNO + 1 )); R_NUM+=("$_LEAFNO"); R_USE+=("$use"); R_HOSTS+=("$hosts")
+  else
+    R_NUM+=(""); R_USE+=(""); R_HOSTS+=("")
+  fi
+}
+
+# walk ADDR MASK PREFIX PREFIXLEN CONNECTOR  (pre-order over the layout tree)
+walk() {
+  local a=$1 m=$2 pre=$3 plen=$4 conn=$5 cidr half cpre cplen clen
+  int2ip "$a"; cidr="$_S/$m"
+  if [ "$FLAT" -eq 1 ]; then pre="" plen=0 conn=""; fi
+  clen=0; [ -n "$conn" ] && clen=3
+  if [ "${LA[$_PTR]}" -eq "$a" ] && [ "${LM[$_PTR]}" -eq "$m" ]; then
+    _PTR=$(( _PTR + 1 ))
+    add_row 1 "$a" "$m" "$pre$conn$cidr" $(( plen + clen + ${#cidr} ))
+    return
+  fi
+  [ "$FLAT" -eq 1 ] || add_row 0 "$a" "$m" "$pre$conn$cidr" $(( plen + clen + ${#cidr} ))
+  cpre="$pre" cplen=$plen
+  if [ "$conn" = "$T_MID" ]; then cpre="$pre$T_BAR" cplen=$(( plen + 3 ))
+  elif [ -n "$conn" ]; then cpre="$pre$T_GAP" cplen=$(( plen + 3 )); fi
+  half=$(( 1 << (31 - m) ))
+  walk "$a" $(( m + 1 )) "$cpre" "$cplen" "$T_MID"
+  walk $(( a + half )) $(( m + 1 )) "$cpre" "$cplen" "$T_END"
+}
+
+render() {
+  R_NUM=() R_TREE=() R_TLEN=() R_NM=() R_RANGE=() R_USE=() R_HOSTS=() R_LEAF=()
+  _PTR=0 _LEAFNO=0
+  walk "$BASE_A" "$BASE_M" "" 0 ""
+  local n=${#R_TREE[@]} i w0=1 w1=6 w2=7 w3=18 w4=10 w5=5 pad
+  for (( i = 0; i < n; i++ )); do
+    [ ${#R_NUM[$i]} -gt $w0 ] && w0=${#R_NUM[$i]}
+    [ "${R_TLEN[$i]}" -gt $w1 ] && w1=${R_TLEN[$i]}
+    [ ${#R_NM[$i]} -gt $w2 ] && w2=${#R_NM[$i]}
+    [ ${#R_RANGE[$i]} -gt $w3 ] && w3=${#R_RANGE[$i]}
+    [ ${#R_USE[$i]} -gt $w4 ] && w4=${#R_USE[$i]}
+    [ ${#R_HOSTS[$i]} -gt $w5 ] && w5=${#R_HOSTS[$i]}
+  done
+  printf '%s%*s  %-*s' "$C_BOLD" "$w0" "#" "$w1" "Subnet"
+  [ "$SHOW_NETMASK" -eq 1 ] && printf '  %-*s' "$w2" "Netmask"
+  printf '  %-*s  %-*s  %*s%s\n' "$w3" "Range of addresses" "$w4" "Usable IPs" "$w5" "Hosts" "$C_OFF"
+  for (( i = 0; i < n; i++ )); do
+    pad=$(( w1 - R_TLEN[i] ))
+    if [ "${R_LEAF[$i]}" -eq 1 ]; then
+      printf '%s%*s%s  %s%*s' "$C_NUM" "$w0" "${R_NUM[$i]}" "$C_OFF" "${R_TREE[$i]}" "$pad" ""
+      [ "$SHOW_NETMASK" -eq 1 ] && printf '  %-*s' "$w2" "${R_NM[$i]}"
+      printf '  %-*s  %-*s  %*s\n' "$w3" "${R_RANGE[$i]}" "$w4" "${R_USE[$i]}" "$w5" "${R_HOSTS[$i]}"
+    else
+      printf '%s%*s  %s%*s' "$C_DIM" "$w0" "" "${R_TREE[$i]}" "$pad" ""
+      [ "$SHOW_NETMASK" -eq 1 ] && printf '  %-*s' "$w2" "${R_NM[$i]}"
+      printf '  %s%s\n' "${R_RANGE[$i]}" "$C_OFF"
+    fi
+  done
+  int2ip "$BASE_A"
+  printf '%s%d subnet(s) in %s/%d (%d addresses)%s\n' "$C_DIM" "${#LA[@]}" "$_S" "$BASE_M" $(( 1 << (32 - BASE_M) )) "$C_OFF"
+}
+
+render_csv() {
+  local i n=${#LA[@]} a m last f l nm uf ul hosts
+  echo "subnet,netmask,first,last,first_usable,last_usable,hosts"
+  for (( i = 0; i < n; i++ )); do
+    a=${LA[$i]} m=${LM[$i]}
+    last=$(( a + (1 << (32 - m)) - 1 ))
+    int2ip "$a"; f=$_S; int2ip "$last"; l=$_S
+    int2ip $(( (0xFFFFFFFF << (32 - m)) & 0xFFFFFFFF )); nm=$_S
+    if [ "$m" -ge 31 ]; then uf=$f ul=$l hosts=$(( last - a + 1 ))
+    else int2ip $(( a + 1 )); uf=$_S; int2ip $(( last - 1 )); ul=$_S; hosts=$(( last - a - 1 )); fi
+    echo "$f/$m,$nm,$f,$l,$uf,$ul,$hosts"
+  done
+}
+
+# ---- web URL (same query format the HTML page bookmarks) ------------------------
+_BITS=""
+gen_bits() { # pre-order: 1 = divided, 0 = leaf
+  if [ "${LA[$_PTR]}" -eq "$1" ] && [ "${LM[$_PTR]}" -eq "$2" ]; then _PTR=$(( _PTR + 1 )); _BITS+="0"; return; fi
+  _BITS+="1"
+  gen_bits "$1" $(( $2 + 1 ))
+  gen_bits $(( $1 + (1 << (31 - $2)) )) $(( $2 + 1 ))
+}
+web_query() {
+  local i j nib chunk hex=""
+  _BITS="" _PTR=0
+  gen_bits "$BASE_A" "$BASE_M"
+  for (( i = 0; i < ${#_BITS}; i += 4 )); do
+    nib=0 chunk="${_BITS:i:4}"
+    for (( j = 0; j < ${#chunk}; j++ )); do [ "${chunk:j:1}" = 1 ] && nib=$(( nib | (1 << j) )); done
+    hex+=$(printf '%x' "$nib")
+  done
+  int2ip "$BASE_A"
+  echo "?network=$_S&mask=$BASE_M&division=${#_BITS}.$hex"
+}
+
+open_url() {
+  if command -v open >/dev/null 2>&1; then open "$1"
+  elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$1" >/dev/null 2>&1 &
+  else echo "Open this URL in your browser: $1"; fi
+}
+
+# Open the page as a local file. macOS `open` drops query strings from file://
+# URLs, so hop through a tiny redirect page that carries the full URL.
+open_file_page() {
+  local url="file://$APP_DIR/subnets.html$1" shim
+  [ -f "$APP_DIR/subnets.html" ] || die "can't find $APP_DIR/subnets.html"
+  if [ "$open_browser" -eq 0 ]; then echo "$url"; return; fi
+  shim="$(mktemp -t subnetviz).html"
+  printf '<meta http-equiv="refresh" content="0;url=%s">\n' "$url" > "$shim"
+  open_url "$shim"
+  echo "Opened $url"
+}
+
+# ---- interactive mode ------------------------------------------------------------
+# leaf_index N -> sets _I to the 0-based index of displayed subnet #N
+leaf_index() {
+  if ! [[ "$1" =~ ^[0-9]+$ ]] || [ "$1" -lt 1 ] || [ "$1" -gt ${#LA[@]} ]; then
+    _ERR="no subnet #$1 (pick 1-${#LA[@]})"; return 1
+  fi
+  _I=$(( $1 - 1 ))
+}
+
+interactive() {
+  local line cmd msg="" arg nums n i saved_a saved_m
+  [ -t 0 ] || die "--interactive needs a terminal"
+  while true; do
+    [ -t 1 ] && printf '\033[H\033[2J'
+    render
+    echo
+    [ -n "$msg" ] && echo "$msg" && echo
+    echo "${C_DIM}d N..  divide   j N [/M]  join   s BITS  split all   b CIDR  new base   r  reset"
+    echo "m  netmask col   f  flat/tree   c  csv   w  open in browser   ?  help   q  quit${C_OFF}"
+    IFS= read -r -e -p "subnetviz> " line || { echo; break; }
+    set -f; set -- $line; set +f
+    cmd="${1:-}"; [ $# -gt 0 ] && shift
+    msg=""
+    case "$cmd" in
+      "") ;;
+      d|divide)
+        [ $# -gt 0 ] || { msg="usage: d N [N...]  (e.g. d 3, or d 1 2 4)"; continue; }
+        # divide highest numbers first so earlier numbers stay valid
+        nums=$(printf '%s\n' "$@" | sort -rn)
+        for n in $nums; do
+          if leaf_index "$n" && divide_leaf "$_I"; then :; else msg="$_ERR"; break; fi
+        done ;;
+      j|join)
+        [ $# -gt 0 ] || { msg="usage: j N [/M]  (join #N with its sibling, or up to /M)"; continue; }
+        arg="${2:-}"; arg="${arg#/}"
+        if [ -n "$arg" ] && ! [[ "$arg" =~ ^[0-9]+$ ]]; then msg="bad mask: $2"; continue; fi
+        if leaf_index "$1" && join_leaf "$_I" "$arg"; then :; else msg="$_ERR"; fi ;;
+      s|split)
+        arg="${1:-}"; arg="${arg#/}"
+        if ! [[ "$arg" =~ ^[0-9]+$ ]]; then msg="usage: s BITS  (e.g. s 24)"; continue; fi
+        split_all "$arg" || msg="$_ERR" ;;
+      b|base)
+        [ $# -gt 0 ] || { msg="usage: b CIDR  (e.g. b 10.0.0.0/16)"; continue; }
+        if parse_cidr "$1"; then BASE_A=$_A BASE_M=$_M; reset_layout; msg="$_ERR"; else msg="$_ERR"; fi ;;
+      r|reset) reset_layout ;;
+      m|netmask) SHOW_NETMASK=$(( 1 - SHOW_NETMASK )) ;;
+      f|flat) FLAT=$(( 1 - FLAT )) ;;
+      c|csv) msg="$(render_csv)" ;;
+      w|web) msg="$(open_file_page "$(web_query)" 2>&1)" ;;
+      u|url) msg="file://$APP_DIR/subnets.html$(web_query)" ;;
+      \?|h|help)
+        msg="d N [N...]   divide subnet #N in half (several at once: d 1 3 4)
+j N [/M]     join #N with its sibling, or merge everything up to /M
+s BITS       split every subnet larger than /BITS into /BITS
+b CIDR       start over with a new base network
+r            reset to the undivided base network
+m / f / c    toggle netmask column / toggle tree / print CSV
+w / u        open this layout in the browser / print its URL
+q            quit" ;;
+      q|quit|exit) break ;;
+      *) msg="unknown command: $cmd  (? for help)" ;;
+    esac
+  done
+}
+
 # ---- argument parsing --------------------------------------------------------
-cidr="" split="" mode="file" port="" bind="127.0.0.1" open_browser=1
+cidr="" split="" mode="term" port="" bind="127.0.0.1" open_browser=1
+want_interactive=0 csv=0 no_color=0
+DIVIDES=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    -h|--help)    usage; exit 0 ;;
-    -V|--version) echo "$PROG $VERSION"; exit 0 ;;
-    -s|--split)   [ $# -ge 2 ] || die "$1 needs a value"; split="$2"; shift ;;
-    --split=*)    split="${1#*=}" ;;
-    -p|--port)    [ $# -ge 2 ] || die "$1 needs a value"; port="$2"; shift ;;
-    --port=*)     port="${1#*=}" ;;
-    -b|--bind)    [ $# -ge 2 ] || die "$1 needs a value"; bind="$2"; shift ;;
-    --bind=*)     bind="${1#*=}" ;;
-    --serve)      mode="serve" ;;
-    --docker)     mode="docker" ;;
-    -n|--no-open) open_browser=0 ;;
-    -*)           die "unknown option: $1 (see --help)" ;;
-    *)            [ -z "$cidr" ] || die "only one CIDR may be given"; cidr="$1" ;;
+    -h|--help)        usage; exit 0 ;;
+    -V|--version)     echo "$PROG $VERSION"; exit 0 ;;
+    -s|--split)       [ $# -ge 2 ] || die "$1 needs a value"; split="$2"; shift ;;
+    --split=*)        split="${1#*=}" ;;
+    -d|--divide)      [ $# -ge 2 ] || die "$1 needs a value"; DIVIDES+=("$2"); shift ;;
+    --divide=*)       DIVIDES+=("${1#*=}") ;;
+    -i|--interactive) want_interactive=1 ;;
+    -f|--flat)        FLAT=1 ;;
+    -m|--netmask)     SHOW_NETMASK=1 ;;
+    --csv)            csv=1 ;;
+    --no-color)       no_color=1 ;;
+    -w|--web)         mode="web" ;;
+    --serve)          mode="serve" ;;
+    --docker)         mode="docker" ;;
+    -p|--port)        [ $# -ge 2 ] || die "$1 needs a value"; port="$2"; shift ;;
+    --port=*)         port="${1#*=}" ;;
+    -b|--bind)        [ $# -ge 2 ] || die "$1 needs a value"; bind="$2"; shift ;;
+    --bind=*)         bind="${1#*=}" ;;
+    -n|--no-open)     open_browser=0 ;;
+    -*)               die "unknown option: $1 (see --help)" ;;
+    *)                [ -z "$cidr" ] || die "only one CIDR may be given"; cidr="$1" ;;
   esac
   shift
 done
 
 # --port alone implies --serve
-[ "$mode" = "file" ] && [ -n "$port" ] && mode="serve"
-if [ -z "$port" ]; then
-  [ "$mode" = "docker" ] && port=5001 || port=8000
-fi
-[[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "invalid port: $port"
+if [ -n "$port" ] && { [ "$mode" = "term" ] || [ "$mode" = "web" ]; }; then mode="serve"; fi
 
-# ---- build the query string --------------------------------------------------
-query=""
-if [ -n "$cidr" ] || [ -n "$split" ]; then
-  [ -n "$cidr" ] || cidr="192.168.0.0/16"
-  [[ "$cidr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/([0-9]{1,2})$ ]] \
-    || die "invalid CIDR: $cidr (expected e.g. 10.0.0.0/16)"
-  for i in 1 2 3 4; do
-    [ "${BASH_REMATCH[$i]}" -le 255 ] || die "invalid CIDR: $cidr (octet > 255)"
-  done
-  network="${cidr%/*}"
-  mask="${cidr#*/}"
-  [ "$mask" -le 32 ] || die "invalid mask: /$mask (must be 0-32)"
-
-  # The page encodes the division tree as a pre-order bit string
-  # ('1' = divided, '0' = leaf), packed LSB-first into hex nibbles.
-  bits="0"
-  if [ -n "$split" ]; then
-    split="${split#/}"
-    [[ "$split" =~ ^[0-9]+$ ]] || die "invalid --split: $split"
-    [ "$split" -le 32 ] || die "--split must be <= 32"
-    [ "$split" -ge "$mask" ] || die "--split /$split is larger than the base network /$mask"
-    depth=$(( split - mask ))
-    [ "$depth" -le 12 ] || die "--split /$split from /$mask is $depth levels ($(( 1 << depth )) subnets); max is 12 levels"
-    bits="0"
-    for (( d = 0; d < depth; d++ )); do bits="1${bits}${bits}"; done
-  fi
-  hex=""
-  for (( i = 0; i < ${#bits}; i += 4 )); do
-    nib=0 chunk="${bits:i:4}"
-    for (( j = 0; j < ${#chunk}; j++ )); do
-      [ "${chunk:j:1}" = 1 ] && nib=$(( nib | (1 << j) ))
-    done
-    hex+=$(printf '%x' "$nib")
-  done
-  query="?network=${network}&mask=${mask}&division=${#bits}.${hex}"
+# No CIDR at a terminal with nothing else asked for: start interactively.
+if [ -z "$cidr" ] && [ "$mode" = "term" ] && [ -z "$split" ] && [ ${#DIVIDES[@]} -eq 0 ] && [ "$csv" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+  want_interactive=1
 fi
 
-open_url() {
-  local url="$1"
-  if [ "$open_browser" -eq 0 ]; then return; fi
-  if command -v open >/dev/null 2>&1; then open "$url"
-  elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$url" >/dev/null 2>&1 &
-  else echo "Open this URL in your browser: $url"
-  fi
-}
+# ---- build the layout --------------------------------------------------------
+parse_cidr "${cidr:-$DEFAULT_CIDR}" || die "$_ERR"
+[ -n "$_ERR" ] && echo "$PROG: $_ERR" >&2
+BASE_A=$_A BASE_M=$_M
+reset_layout
+
+if [ -n "$split" ]; then
+  split="${split#/}"
+  [[ "$split" =~ ^[0-9]+$ ]] || die "invalid --split: $split"
+  split_all "$split" || die "$_ERR"
+fi
+for d in ${DIVIDES[@]+"${DIVIDES[@]}"}; do
+  parse_cidr "$d" || die "$_ERR"
+  [ -n "$_ERR" ] && echo "$PROG: $_ERR" >&2
+  divide_cidr "$_A" "$_M" || die "$_ERR"
+done
+
+if [ "$no_color" -eq 0 ] && [ -z "${NO_COLOR:-}" ] && [ -t 1 ]; then USE_COLOR=1; fi
+setup_color
+
+# ---- run ---------------------------------------------------------------------
+display_host() { [ "$bind" = "0.0.0.0" ] && echo "localhost" || echo "$bind"; }
 
 # Open the browser once the server answers (runs in the background).
 open_when_ready() {
-  local url="$1" check="http://127.0.0.1:${port}/"
   [ "$open_browser" -eq 1 ] || return 0
   (
     for _ in $(seq 1 50); do
-      if curl -fsS -o /dev/null "$check" 2>/dev/null; then open_url "$url"; exit 0; fi
+      if curl -fsS -o /dev/null "http://127.0.0.1:${port}/" 2>/dev/null; then open_url "$1"; exit 0; fi
       sleep 0.2
     done
-    echo "$PROG: server did not respond; open $url manually" >&2
+    echo "$PROG: server did not respond; open $1 manually" >&2
   ) &
 }
 
-display_host() { [ "$bind" = "0.0.0.0" ] && echo "localhost" || echo "$bind"; }
-
-# ---- run ---------------------------------------------------------------------
 case "$mode" in
-  file)
-    page="$APP_DIR/subnets.html"
-    [ -f "$page" ] || die "can't find $page"
-    url="file://${page}${query}"
-    if [ "$open_browser" -eq 0 ]; then echo "$url"; exit 0; fi
-    if [ -z "$query" ]; then
-      open_url "$url"
+  term)
+    if [ "$want_interactive" -eq 1 ]; then interactive
+    elif [ "$csv" -eq 1 ]; then render_csv
+    else render; fi
+    ;;
+
+  web)
+    open_file_page "$(web_query)"
+    ;;
+
+  serve|docker)
+    [ -n "$port" ] || { [ "$mode" = "docker" ] && port=5001 || port=8000; }
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "invalid port: $port"
+    query="$(web_query)"
+    if [ "$mode" = "serve" ]; then
+      command -v python3 >/dev/null 2>&1 || die "--serve needs python3 (or use --web / --docker)"
+      url="http://$(display_host):${port}/subnets.html${query}"
+      echo "Serving Visual Subnet Calculator at $url  (Ctrl-C to stop)"
+      open_when_ready "$url"
+      exec python3 -m http.server "$port" --bind "$bind" --directory "$APP_DIR"
     else
-      # macOS `open` drops query strings from file:// URLs, so hop through a
-      # tiny redirect page that carries the full URL.
-      shim="$(mktemp -t subnetviz).html"
-      printf '<meta http-equiv="refresh" content="0;url=%s">\n' "$url" > "$shim"
-      open_url "$shim"
+      command -v docker >/dev/null 2>&1 || die "--docker needs Docker installed and running"
+      docker info >/dev/null 2>&1 || die "Docker daemon isn't running"
+      image="subnetviz:$VERSION"
+      if ! docker image inspect "$image" >/dev/null 2>&1; then
+        echo "Building Docker image $image ..."
+        docker build -q -t "$image" "$APP_DIR" >/dev/null
+      fi
+      url="http://$(display_host):${port}/${query}"
+      echo "Running Visual Subnet Calculator at $url  (Ctrl-C to stop)"
+      open_when_ready "$url"
+      exec docker run --rm --name "subnetviz-$port" -p "${bind}:${port}:80" "$image"
     fi
-    echo "Opened $url"
-    ;;
-
-  serve)
-    command -v python3 >/dev/null 2>&1 || die "--serve needs python3 (or use --docker, or omit --serve to open the file directly)"
-    url="http://$(display_host):${port}/subnets.html${query}"
-    echo "Serving Visual Subnet Calculator at $url  (Ctrl-C to stop)"
-    open_when_ready "$url"
-    exec python3 -m http.server "$port" --bind "$bind" --directory "$APP_DIR"
-    ;;
-
-  docker)
-    command -v docker >/dev/null 2>&1 || die "--docker needs Docker installed and running"
-    docker info >/dev/null 2>&1 || die "Docker daemon isn't running"
-    image="subnetviz:$VERSION"
-    if ! docker image inspect "$image" >/dev/null 2>&1; then
-      echo "Building Docker image $image ..."
-      docker build -q -t "$image" "$APP_DIR" >/dev/null
-    fi
-    url="http://$(display_host):${port}/${query}"
-    echo "Running Visual Subnet Calculator at $url  (Ctrl-C to stop)"
-    open_when_ready "$url"
-    exec docker run --rm --name "subnetviz-$port" -p "${bind}:${port}:80" "$image"
     ;;
 esac
