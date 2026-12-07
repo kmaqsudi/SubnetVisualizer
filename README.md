@@ -3,7 +3,7 @@
 
 ![Subnet Visualizer](./img/visualsubnetcalc.jpg)
 
-Interactive visual subnetting tool that lets you iteratively divide / join subnets and bookmark the resulting layout via a query string.
+Visual subnetting tool for the terminal: divide and join subnets, see the address tree, export CSV. An HTML version (the original web calculator) is still available on request with `--web`.
 
 ## Install (Homebrew)
 
@@ -20,25 +20,54 @@ Upgrade later with `brew upgrade --fetch-HEAD subnetviz`.
 subnetviz [CIDR] [options]
 ```
 
+```
+$ subnetviz 10.0.0.0/16 -s 18 -d 10.0.64.0/18
+#  Subnet                 Range of addresses         Usable IPs                 Hosts
+   10.0.0.0/16            10.0.0.0 - 10.0.255.255
+   ├─ 10.0.0.0/17         10.0.0.0 - 10.0.127.255
+1  │  ├─ 10.0.0.0/18      10.0.0.0 - 10.0.63.255     10.0.0.1 - 10.0.63.254     16382
+   │  └─ 10.0.64.0/18     10.0.64.0 - 10.0.127.255
+2  │     ├─ 10.0.64.0/19  10.0.64.0 - 10.0.95.255    10.0.64.1 - 10.0.95.254     8190
+3  │     └─ 10.0.96.0/19  10.0.96.0 - 10.0.127.255   10.0.96.1 - 10.0.127.254    8190
+   └─ 10.0.128.0/17       10.0.128.0 - 10.0.255.255
+4     ├─ 10.0.128.0/18    10.0.128.0 - 10.0.191.255  10.0.128.1 - 10.0.191.254  16382
+5     └─ 10.0.192.0/18    10.0.192.0 - 10.0.255.255  10.0.192.1 - 10.0.255.254  16382
+5 subnet(s) in 10.0.0.0/16 (65536 addresses)
+```
+
+Run with no arguments (or with `-i`) to work interactively: `d 3` divides subnet #3, `j 3` joins it back with its sibling, `s 24` splits everything into /24s, `w` opens the current layout in the browser, `?` lists all commands.
+
 | Option | Description |
 | --- | --- |
-| `CIDR` | Base network to load, e.g. `10.0.0.0/16` (default `192.168.0.0/16`) |
-| `-s, --split BITS` | Pre-divide the base network into `/BITS` subnets (max 12 levels deep) |
-| `--serve` | Serve over HTTP with `python3` instead of opening the file directly |
-| `-p, --port PORT` | Port for `--serve` (default 8000) or `--docker` (default 5001). Implies `--serve` |
-| `-b, --bind ADDR` | Address to bind with `--serve` / `--docker` (default `127.0.0.1`) |
-| `--docker` | Build and run the nginx Docker image (foreground, Ctrl-C stops it) |
-| `-n, --no-open` | Don't launch a browser; just print the URL |
+| `CIDR` | Base network, e.g. `10.0.0.0/16` (default `192.168.0.0/16`) |
+| **Layout** | |
+| `-s, --split BITS` | Split every subnet into `/BITS` subnets |
+| `-d, --divide CIDR` | Divide `CIDR` in half (repeatable; carves it out first if needed) |
+| **Terminal output** (default) | |
+| `-i, --interactive` | Divide/join at a prompt (default when no CIDR is given) |
+| `-f, --flat` | Plain table, no tree |
+| `-m, --netmask` | Show the dotted netmask column |
+| `--csv` | CSV output, one row per subnet |
+| `--no-color` | Disable colors (also honors `NO_COLOR`) |
+| **Web output** (only when asked) | |
+| `-w, --web` | Open the HTML calculator in your browser with this layout |
+| `--serve` | Like `--web`, but serve over HTTP with `python3` |
+| `--docker` | Like `--web`, but run the nginx Docker image (Ctrl-C stops it) |
+| `-p, --port PORT` | Port for `--serve` (8000) / `--docker` (5001); implies `--serve` |
+| `-b, --bind ADDR` | Bind address for `--serve` / `--docker` (default `127.0.0.1`) |
+| `-n, --no-open` | With web modes: print the URL instead of opening a browser |
 | `-h, --help` / `-V, --version` | Help / version |
 
 Examples:
 
 ```
-subnetviz                              # open the calculator
-subnetviz 10.0.0.0/16 --split 20       # 10.0.0.0/16 already split into 16 x /20
-subnetviz 172.16.0.0/12 --port 9000    # serve on http://127.0.0.1:9000
-subnetviz --docker                     # run in Docker on http://127.0.0.1:5001
-subnetviz 10.0.0.0/8 -s 12 -n          # just print the bookmarkable URL
+subnetviz                                        # interactive, starting from 192.168.0.0/16
+subnetviz 10.0.0.0/16 -s 20                      # 10.0.0.0/16 as 16 x /20
+subnetviz 10.0.0.0/22 -s 24 -f -m                # flat table with netmasks
+subnetviz 10.0.0.0/16 -d 10.0.0.0/24 -d 10.0.0.0/25   # carve out small subnets
+subnetviz 10.0.0.0/20 -s 24 --csv > subnets.csv  # export
+subnetviz 10.0.0.0/16 -s 20 --web                # same layout in the browser
+subnetviz 172.16.0.0/12 --port 9000              # browser view served on :9000
 ```
 
 ## Run from a clone (no install)
@@ -46,7 +75,7 @@ subnetviz 10.0.0.0/8 -s 12 -n          # just print the bookmarkable URL
 ```
 git clone https://github.com/kmaqsudi/SubnetVisualizer.git
 cd SubnetVisualizer
-./subnetviz            # same options as above
+./subnetviz 10.0.0.0/16 -s 18   # same options as above
 ```
 
 Or skip the script entirely: the app is fully static (HTML + JS + images), so you can just open `subnets.html` in a browser.
