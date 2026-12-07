@@ -3,61 +3,67 @@
 
 ![Subnet Visualizer](./img/visualsubnetcalc.jpg)
 
-## Run locally (no Docker)
-
-Because the app is now completely static (HTML + JS + images), you have multiple simple options:
-
-### 1. Open the file directly
-Just open `subnets.html` in your browser (double‑click or drag into a tab).
-
-### 2. Serve via a tiny Python web server
-```
-cd Applications/SubnetVisualizer
-python3 -m http.server 8000
-# or specify a different port: python3 -m http.server 5173
-# Then in your browser:
-http://localhost:8000/subnets.html
-```
-(Serving avoids any stricter browser `file://` policies.)
-
-### 3. Serve with Node (optional)
-```
-cd Applications/SubnetVisualizer
-npx serve .   # or: npx http-server .
-```
-
----
-## Run with Docker
-
-A lightweight image (nginx:alpine) now serves the static content.
-```
-cd Applications/SubnetVisualizer
-# Build
-docker build -t subnets .
-# Run (map container port 80 to host 5001)
-docker run -d --name subnets -p 5001:80 subnets
-
-# Open in browser (root or explicit file both work now):
-http://localhost:5001/
-# or
-http://localhost:5001/subnets.html
-```
-To rebuild after changes:
-```
-docker build --no-cache -t subnets . && docker restart subnets
-```
-
-### Docker image notes
-- Base image changed from deprecated `php:5.6-apache` to `nginx:alpine` (smaller, maintained, faster start).
-- `index.php` is no longer required (root now serves `subnets.html` as `index.html`).
-- A simple `HEALTHCHECK` was added.
-- All content is static; no server‑side execution required.
-
-If you no longer need the legacy PHP bits (`index.php`, `gennum.php`), you may delete them. The pre-generated glyph images in `img/` make `gennum.php` unnecessary.
-
----
-## Project Overview
 Interactive visual subnetting tool that lets you iteratively divide / join subnets and bookmark the resulting layout via a query string.
+
+## Install (Homebrew)
+
+```
+brew tap kmaqsudi/subnetvisualizer https://github.com/kmaqsudi/SubnetVisualizer
+brew install --HEAD subnetviz
+```
+
+Upgrade later with `brew upgrade --fetch-HEAD subnetviz`.
+
+## Usage
+
+```
+subnetviz [CIDR] [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `CIDR` | Base network to load, e.g. `10.0.0.0/16` (default `192.168.0.0/16`) |
+| `-s, --split BITS` | Pre-divide the base network into `/BITS` subnets (max 12 levels deep) |
+| `--serve` | Serve over HTTP with `python3` instead of opening the file directly |
+| `-p, --port PORT` | Port for `--serve` (default 8000) or `--docker` (default 5001). Implies `--serve` |
+| `-b, --bind ADDR` | Address to bind with `--serve` / `--docker` (default `127.0.0.1`) |
+| `--docker` | Build and run the nginx Docker image (foreground, Ctrl-C stops it) |
+| `-n, --no-open` | Don't launch a browser; just print the URL |
+| `-h, --help` / `-V, --version` | Help / version |
+
+Examples:
+
+```
+subnetviz                              # open the calculator
+subnetviz 10.0.0.0/16 --split 20       # 10.0.0.0/16 already split into 16 x /20
+subnetviz 172.16.0.0/12 --port 9000    # serve on http://127.0.0.1:9000
+subnetviz --docker                     # run in Docker on http://127.0.0.1:5001
+subnetviz 10.0.0.0/8 -s 12 -n          # just print the bookmarkable URL
+```
+
+## Run from a clone (no install)
+
+```
+git clone https://github.com/kmaqsudi/SubnetVisualizer.git
+cd SubnetVisualizer
+./subnetviz            # same options as above
+```
+
+Or skip the script entirely: the app is fully static (HTML + JS + images), so you can just open `subnets.html` in a browser.
+
+## Docker (manual)
+
+`subnetviz --docker` does this for you, but if you prefer to run it by hand:
+
+```
+docker build -t subnets .
+docker run -d --name subnets -p 5001:80 subnets
+# http://localhost:5001/
+```
+
+The image is `nginx:alpine` serving `subnets.html` as `index.html`, with gzip, image caching and a `HEALTHCHECK`.
+
+`index.php` and `gennum.php` are legacy and not used; the pre-generated glyph images in `img/` make `gennum.php` unnecessary.
 
 ---
 Credit: Based on Davidc's subnets project.
